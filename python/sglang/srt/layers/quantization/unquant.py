@@ -46,6 +46,7 @@ from sglang.srt.layers.quantization.base_config import (
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
 from sglang.srt.runtime_context import (
+    get_context,
     get_exec,
     get_lora,
 )
@@ -54,6 +55,7 @@ from sglang.srt.utils import (
     get_bool_env_var,
     is_cpu,
     is_cuda,
+    is_gfx946_supported,
     is_hip,
     is_npu,
     set_weight_attrs,
@@ -103,6 +105,7 @@ class Bf16GemmBackend(Enum):
     AUTO = "auto"
     CUTEDSL = "cutedsl"
     GEMV = "gemv"
+    BOLTOPS_AUTO = "boltops-auto"
     TORCH = "torch"
 
     def is_auto(self) -> bool:
@@ -178,7 +181,9 @@ def initialize_bf16_gemm_config(server_args: ServerArgs) -> None:
 
     from sglang.srt.utils import is_sm100_supported
 
-    backend_str = server_args.bf16_gemm_backend
+    if server_args.gemm_backend is not None and not is_gfx946_supported():
+        raise ValueError("--gemm-backend requires gfx946")
+    backend_str = server_args.gemm_backend or server_args.bf16_gemm_backend
     if backend_str == "auto" and is_sm100_supported():
         backend_str = (
             "torch"
@@ -187,6 +192,10 @@ def initialize_bf16_gemm_config(server_args: ServerArgs) -> None:
         )
 
     backend = Bf16GemmBackend(backend_str)
+    if backend == Bf16GemmBackend.BOLTOPS_AUTO:
+        if get_exec().deterministic.enable_deterministic_inference:
+            raise ValueError("BoltOps GEMM does not support deterministic inference")
+        logger.info("Using BoltOps automatic GEMM dispatch on gfx946")
 
     if backend.is_gemv():
         if torch.cuda.get_device_capability()[0] != 9:
@@ -290,6 +299,12 @@ def bf16_gemm_dispatch(
     return F.linear(x, weight, bias)
 
 
+def get_gemm_backend() -> Optional[str]:
+    if not get_context().is_config_namespace_published("exec"):
+        return None
+    return get_exec().kernel.gemm_backend
+
+
 def get_bf16_gemm_backend() -> Bf16GemmBackend:
     global _BF16_GEMM_BACKEND
     if _BF16_GEMM_BACKEND is None:
@@ -384,7 +399,17 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 output = output.view(x_shapes[0], x_shapes[1], -1)
             return output
 
-        elif _use_aiter and type(layer.weight.data) is torch.Tensor:
+        elif get_bf16_gemm_backend() == Bf16GemmBackend.BOLTOPS_AUTO:
+            from .boltops_linear import boltops_linear
+
+            result = boltops_linear(x, layer.weight, bias)
+            if result is not None:
+                return result
+        elif (
+            _use_aiter
+            and get_gemm_backend() != "torch"
+            and type(layer.weight.data) is torch.Tensor
+        ):
             return tgemm.mm(x, layer.weight, bias, otype=x.dtype)
 
         elif (
@@ -437,6 +462,12 @@ class UnquantizedLinearMethod(LinearMethodBase):
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Run an inference-only BF16 linear into caller-owned storage."""
+        if x.ndim == 2 and get_bf16_gemm_backend() == Bf16GemmBackend.BOLTOPS_AUTO:
+            from .boltops_linear import boltops_linear
+
+            result = boltops_linear(x, layer.weight, bias, out=output)
+            if result is not None:
+                return result
         if envs.SGLANG_BF16_GEMM_LOG_SHAPES.get() and x.ndim == 2:
             _log_bf16_gemm_shape(
                 x.shape[0], layer.weight.shape[0], layer.weight.shape[1]
