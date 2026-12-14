@@ -464,6 +464,7 @@ class Envs:
     SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK = EnvBool(True)
     SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY = EnvInt(0)
     SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE = EnvBool(True)
+    SGLANG_KV_FREE_OWNED_SEGMENTS = EnvBool(False)
     # Physical KV-page checks: committed<=allocated + no page alias.
     SGLANG_CHECK_KV_PAGE_INVARIANTS = EnvBool(False)
     # Reject FP8 KV-cache startup when a model did not load positive K/V
@@ -544,6 +545,10 @@ class Envs:
     # HND KV layout folds (page, head) into one paged index for per-kv-head sparse
     # page tables (DP attn); paged backends like trtllm_mha consume it directly.
     SGLANG_USE_HND_KVCACHE = EnvBool(False)
+    SGLANG_FUSE_UNIT_SCALE_FP8_KV_STORE = EnvBool(False)
+    # 1 fuses QK norm and mRoPE. 2 also writes FP8 K/V and emits FP8 Q.
+    SGLANG_SHB_FUSE_PREFILL_QK_MROPE = EnvInt(0)
+    SGLANG_USE_AITER_QK_FUSED_ROPE = EnvBool(False)
 
     # Attention (aiter, ROCm): route NEXTN spec draft_extend (EAGLE-v2 KV
     # catch-up) through aiter unified_attention (GQA-packed + split-KV) instead
