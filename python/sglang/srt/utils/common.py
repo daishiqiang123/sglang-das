@@ -1077,6 +1077,21 @@ def is_gfx938_supported():
     return False
 
 
+@lru_cache(maxsize=None)
+def is_gfx946_supported(device=None) -> bool:
+    """Check for gfx946 only, ignoring HIP feature suffixes such as :xnack-."""
+    if not is_hcu():
+        return False
+    if (
+        device is not None
+        and not isinstance(device, int)
+        and torch.device(device).type != "cuda"
+    ):
+        return False
+    props = torch.cuda.get_device_properties(device)
+    return getattr(props, "gcnArchName", "").partition(":")[0] == "gfx946"
+
+
 @lru_cache(maxsize=1)
 def is_gfx942_supported():
     """
@@ -3381,7 +3396,12 @@ def round_up(x: int, y: int) -> int:
     return ((x - 1) // y + 1) * y
 
 
-setattr(triton, "next_power_of_2", next_power_of_2)
+# Preserve the host helper's zero handling and let Triton kernels call it.
+triton.next_power_of_2 = (
+    triton.constexpr_function(next_power_of_2)
+    if hasattr(triton, "constexpr_function")
+    else next_power_of_2
+)
 
 
 class EmptyContextManager:
