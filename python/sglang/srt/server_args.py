@@ -436,6 +436,7 @@ MAMBA_BACKEND_CHOICES = ["triton", "flashinfer"]
 
 LINEAR_ATTN_KERNEL_BACKEND_CHOICES = [
     "triton",
+    "flash_qla",
     "cutedsl",
     "flashinfer",
     "flashkda",

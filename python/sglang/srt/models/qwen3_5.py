@@ -42,6 +42,7 @@ from sglang.srt.configs.qwen3_5 import (
 
 # Distributed
 from sglang.srt.distributed import get_pp_group
+from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers.attention.mamba.mamba import mamba_v2_sharded_weight_loader
@@ -119,6 +120,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_gfx95_supported,
+    is_gfx946_supported,
     is_hip,
     is_npu,
     is_xpu,
@@ -435,6 +437,19 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             tp_rank=self.attn_tp_rank,
             tp_size=self.attn_tp_size,
             prefix=add_prefix("out_proj", prefix),
+        )
+
+        self._boltops_fused_decode = (
+            envs.SGLANG_USE_BOLTOPS_GDN_DECODE_FUSED.get()
+            and is_gfx946_supported()
+            and self.attn_tp_size == 1
+            and self.num_k_heads == 16
+            and self.num_v_heads == 32
+            and self.head_k_dim == self.head_v_dim == 128
+            and self.norm.norm_before_gate
+            and self.norm.group_size is None
+            and self.norm.bias is None
+            and self.norm.activation in ("swish", "silu")
         )
 
     @staticmethod
@@ -788,7 +803,22 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     backend, projected_states_qkvz, projected_states_ba, forward_batch
                 )
 
+        decode_kwargs = {}
         if (
+            self._boltops_fused_decode
+            and forward_batch.forward_mode.is_decode()
+            and projected_states_qkvz.dtype == self.norm.weight.dtype == torch.bfloat16
+            and projected_states_qkvz.shape[1] == 12288
+            and projected_states_ba.shape[1] == 64
+        ):
+            mixed_qkv = projected_states_qkvz
+            z = projected_states_qkvz[:, 8192:].view(-1, 32, 128)
+            b, a = projected_states_ba.split(32, dim=1)
+            decode_kwargs = {
+                "norm_weight": self.norm.weight,
+                "norm_eps": self.layer_norm_epsilon,
+            }
+        elif (
             self.num_v_heads // self.num_k_heads in _GDN_FUSED_QKVZBA_RATIOS
             and not _is_npu
         ):
@@ -823,7 +853,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             mixed_qkv=mixed_qkv,
             a=a,
             b=b,
+            **decode_kwargs,
         )
+        if decode_kwargs and core_attn_out.ndim == 2:
+            output, _ = self.out_proj(core_attn_out)
+            return output
 
         z_shape_og = z.shape
         # reshape input data into 2D tensor
