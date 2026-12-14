@@ -39,6 +39,7 @@ from sglang.srt.utils import (
     is_blackwell_supported,
     is_cpu,
     is_cuda,
+    is_gfx946_supported,
     is_hcu,
     is_hip,
     is_musa,
@@ -601,6 +602,9 @@ class VisionFlash3Attention(nn.Module):
         )
         if s_aux is not None:
             fa_kwargs["sinks"] = s_aux
+        if is_gfx946_supported(q.device):
+            # The gfx946 FA varlen kernel requires dense inputs, including V from packed QKV.
+            q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
         output = flash_attn_func(q, k, v, **fa_kwargs)
 
         return output
@@ -1460,7 +1464,7 @@ class VisionAttention(nn.Module):
             # overhead.
             rotary_fn = (
                 apply_rotary_pos_emb_native_eager
-                if envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+                if is_gfx946_supported() or envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
                 else apply_rotary_pos_emb
             )
             q, k = rotary_fn(q, k, cos, sin)

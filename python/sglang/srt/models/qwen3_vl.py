@@ -45,6 +45,10 @@ from sglang.srt.layers.linear import ColumnParallelLinear, RowParallelLinear
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.pooler import Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.unquant import (
+    UnquantizedLinearMethod,
+    get_gemm_backend,
+)
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.vocab_parallel_embedding import (
@@ -78,6 +82,7 @@ from sglang.srt.utils import (
     add_prefix,
     cpu_has_amx_support,
     is_cpu,
+    is_gfx946_supported,
     is_npu,
     round_up,
 )
@@ -201,6 +206,14 @@ class Qwen3VLVisionPatchEmbed(nn.Module):
         return hidden_states
 
 
+class _Gfx946VisionBF16LinearMethod(UnquantizedLinearMethod):
+    def apply(self, layer, x, bias=None):
+        from sglang.srt.layers.quantization.boltops_linear import boltops_linear
+
+        result = boltops_linear(x, layer.weight, bias)
+        return result if result is not None else super().apply(layer, x, bias)
+
+
 class Qwen3_VisionBlock(nn.Module):
 
     def __init__(
@@ -245,6 +258,19 @@ class Qwen3_VisionBlock(nn.Module):
             prefix=f"{prefix}.mlp",
             use_data_parallel=use_data_parallel,
         )
+
+        # The gfx946 DTK biased BF16 GEMM stalls in these two ViT projections.
+        if (
+            self.attn.tp_size == 1
+            and is_gfx946_supported()
+            and get_gemm_backend() is None
+        ):
+            for proj in (self.attn.qkv_proj, self.mlp.linear_fc1):
+                if (
+                    type(proj.quant_method) is UnquantizedLinearMethod
+                    and proj.weight.dtype == torch.bfloat16
+                ):
+                    proj.quant_method = _Gfx946VisionBF16LinearMethod()
 
     def forward(
         self,
