@@ -197,6 +197,22 @@ def _maybe_enable_silu_fp4_quant_fusion(mlp: nn.Module) -> None:
     logger.info("Enabled fused SiLU+mul+FP4-quant for dense MLP down_proj input.")
 
 
+_shb_fp8_prep = (
+    {
+        option.strip()
+        for option in os.getenv("SGLANG_SHB_QWEN35_FP8_PREP", "").split(",")
+        if option.strip()
+    }
+    if is_gfx946_supported()
+    else set()
+)
+if "gdn-out" in _shb_fp8_prep:
+    from sglang.kernels.ops.elementwise.shb_gdn_projection_fp8 import (
+        gdn_gated_rms_to_fp8,
+    )
+if "gate" in _shb_fp8_prep:
+    from sglang.kernels.ops.elementwise.shb_projection_fp8 import sigmoid_gate_to_fp8
+
 if _is_cuda:
     from sglang.kernels.ops.attention.fused_qk_rmsnorm_rope_gate import (
         fused_qk_gemma_rmsnorm_rope_gate,
@@ -450,6 +466,19 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and self.norm.group_size is None
             and self.norm.bias is None
             and self.norm.activation in ("swish", "silu")
+        )
+        self._shb_gdn_out_fp8 = (
+            "gdn-out" in _shb_fp8_prep
+            and self.attn_tp_size == 1
+            and self.num_v_heads == 32
+            and self.head_v_dim == 128
+            and self.norm.activation in ("swish", "silu")
+            and self.norm.norm_before_gate
+            and self.norm.group_size is None
+            and getattr(
+                getattr(self.out_proj, "scheme", None), "channel_fp8_backend", None
+            )
+            == "torch"
         )
 
     @staticmethod
@@ -870,6 +899,27 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             core_attn_out_pad[: core_attn_out.shape[0], :] = core_attn_out
             core_attn_out = core_attn_out_pad
 
+        if (
+            self._shb_gdn_out_fp8
+            and z_shape_og[1:] == (32, 128)
+            and (0 < z_shape_og[0] <= 64 or z_shape_og[0] >= 4096)
+            and core_attn_out.dtype
+            == z.dtype
+            == self.norm.weight.dtype
+            == torch.bfloat16
+            and core_attn_out.is_contiguous()
+            and z.is_contiguous()
+            and self.norm.weight.is_contiguous()
+        ):
+            q, scale = gdn_gated_rms_to_fp8(
+                core_attn_out.view(z_shape_og),
+                z.view(z_shape_og),
+                self.norm.weight,
+                self.layer_norm_epsilon,
+            )
+            output, _ = self.out_proj((q, scale, core_attn_out.dtype))
+            return output
+
         core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(z_shape_og)
         core_attn_out = core_attn_out.reshape(
@@ -916,6 +966,7 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
                 prefix=add_prefix("mlp", prefix.replace(".linear_attn", "")),
                 is_nextn=is_nextn,
                 support_shared_expert_fusion=not _disable_shared_experts_fusion(),
+                shb_fp8_prep=_shb_fp8_prep,
             )
             is_layer_sparse = True
             is_previous_layer_sparse = True
@@ -1144,6 +1195,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                 prefix=add_prefix("mlp", prefix.replace(".self_attn", "")),
                 is_nextn=is_nextn,
                 support_shared_expert_fusion=not _disable_shared_experts_fusion(),
+                shb_fp8_prep=_shb_fp8_prep,
             )
             is_layer_sparse = True
             is_previous_layer_sparse = True
@@ -1160,6 +1212,25 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         self.input_layernorm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = GemmaRMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
+        )
+
+        self._shb_input_fp8 = (
+            "input" in _shb_fp8_prep
+            and self.attn_tp_size == 1
+            and config.hidden_size == 2048
+            and getattr(
+                getattr(self.qkv_proj, "scheme", None), "channel_fp8_backend", None
+            )
+            == "torch"
+        )
+        self._shb_gate_fp8 = (
+            "gate" in _shb_fp8_prep
+            and self.attn_tp_size == 1
+            and self.q_size == 4096
+            and getattr(
+                getattr(self.o_proj, "scheme", None), "channel_fp8_backend", None
+            )
+            == "torch"
         )
 
         self.q_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
@@ -1368,7 +1439,21 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
 
         attn_output = self.attn(q, k, v, forward_batch)
 
-        if self.attn_output_gate:
+        if (
+            self._shb_gate_fp8
+            and gate is not None
+            and gate.ndim == 2
+            and gate.shape == attn_output.shape
+            and gate.is_contiguous()
+            and attn_output.is_contiguous()
+            and gate.dtype == attn_output.dtype == torch.bfloat16
+            and (
+                forward_batch.forward_mode.is_decode()
+                or "gate-prefill" in _shb_fp8_prep
+            )
+        ):
+            attn_output = sigmoid_gate_to_fp8(attn_output, gate)
+        elif self.attn_output_gate:
             if not _is_npu:
                 attn_output = fused_sigmoid_mul(attn_output, gate, inplace=True)
             else:
@@ -1387,16 +1472,38 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         captured_last_layer_outputs: Optional[list[torch.Tensor]] = None,
         **kwargs,
     ):
+        fuse_input_fp8 = (
+            self._shb_input_fp8
+            and residual is not None
+            and isinstance(hidden_states, torch.Tensor)
+            and hidden_states.ndim == 2
+            and hidden_states.shape[0] > 0
+            and hidden_states.shape == residual.shape
+            and hidden_states.is_contiguous()
+            and residual.is_contiguous()
+            and hidden_states.dtype
+            == residual.dtype
+            == self.input_layernorm.weight.dtype
+            == torch.bfloat16
+            and (
+                forward_batch.forward_mode.is_decode()
+                or ("input-prefill" in _shb_fp8_prep and hidden_states.shape[0] >= 4096)
+            )
+        )
         hidden_states, residual = (
             self.layer_communicator.prepare_attn_and_capture_last_layer_outputs(
                 hidden_states,
                 residual,
                 forward_batch,
                 captured_last_layer_outputs=captured_last_layer_outputs,
+                quant_format="shb_gemma_fp8_per_token" if fuse_input_fp8 else "",
             )
         )
 
-        if not forward_batch.forward_mode.is_idle() and hidden_states.shape[0] > 0:
+        tensor_input = (
+            hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
+        )
+        if not forward_batch.forward_mode.is_idle() and tensor_input.shape[0] > 0:
             hidden_states = self.self_attention(
                 positions=positions,
                 hidden_states=hidden_states,
