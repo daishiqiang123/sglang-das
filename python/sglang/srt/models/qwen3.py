@@ -85,10 +85,7 @@ _prefill_qk_mode = (
     envs.SGLANG_SHB_FUSE_PREFILL_QK_MROPE.get() if is_gfx946_supported() else 0
 )
 if _prefill_qk_mode in (1, 2):
-    from sglang.kernels.ops.attention.qwen3_vl_prefill import (
-        qwen3_vl_prefill_qk_norm_mrope,
-        qwen3_vl_prefill_qk_norm_mrope_fp8,
-    )
+    from sglang.kernels.ops.attention.mrope import try_fused_qk_norm_mrope
 
 _has_fused_qk_norm_mrope = False
 if _use_aiter:
@@ -231,7 +228,6 @@ class Qwen3Attention(nn.Module):
             and not _use_fused_qwen_bailing_rotary
             and not get_exec().deterministic.enable_deterministic_inference
             and get_exec().deterministic.rl_on_policy_target is None
-            and (self.num_heads, self.num_kv_heads, self.head_dim) == (32, 8, 128)
             and self.q_norm.variance_epsilon == self.k_norm.variance_epsilon
             and isinstance(self.rotary_emb, MRotaryEmbedding)
             and self.rotary_emb.rotary_dim == self.head_dim
@@ -239,11 +235,10 @@ class Qwen3Attention(nn.Module):
             and self.rotary_emb.mrope_interleaved
             and not self.rotary_emb.mrope_interleaved_glm
             and not self.rotary_emb._force_native
-            and tuple(self.rotary_emb.mrope_section or ()) == (24, 20, 20)
         )
         if self.use_prefill_qk_norm_mrope and layer_id == 0:
             logger.info(
-                "Qwen3-VL Prefill: packed QK RMSNorm + mRoPE enabled (mode %d)",
+                "Prefill: packed QK RMSNorm + mRoPE enabled (mode %d)",
                 _prefill_qk_mode,
             )
         if get_server_args().kv_cache_dtype == "fp8_e4m3":
@@ -286,7 +281,7 @@ class Qwen3Attention(nn.Module):
                 1.0, dtype=torch.float32, device="cpu"
             )
 
-    def _forward_prefill_fp8(self, qkv, positions, forward_batch):
+    def _get_prefill_fp8_kv_cache(self, forward_batch):
         slots = forward_batch.out_cache_loc
         backend = get_attn_backend()
         if (
@@ -300,8 +295,6 @@ class Qwen3Attention(nn.Module):
             or backend.use_sliding_window_kv_pool
             or backend.attn_cp_size != 1
             or slots is None
-            or slots.shape != (qkv.shape[0],)
-            or not slots.is_contiguous()
         ):
             return None
 
@@ -309,54 +302,39 @@ class Qwen3Attention(nn.Module):
         if pool.page_size != 128 or getattr(pool, "kv_cache_layout", None) != "nhd":
             return None
         k_cache, v_cache = pool.get_kv_buffer(self.attn.layer_id)
-        if any(
-            cache.dtype != torch.float8_e4m3fn
-            or cache.shape != k_cache.shape
-            or cache.shape[1:] != (8, 128)
-            or not cache.is_contiguous()
-            for cache in (k_cache, v_cache)
-        ):
-            return None
-        return qwen3_vl_prefill_qk_norm_mrope_fp8(
-            qkv,
-            self.q_norm.weight,
-            self.k_norm.weight,
-            self.rotary_emb.cos_sin_cache,
-            positions,
-            self.q_norm.variance_epsilon,
-            k_cache,
-            v_cache,
-            slots,
-        )
+        return k_cache, v_cache, slots
 
     def forward_prepare_native(self, positions, hidden_states, forward_batch):
         qkv, _ = self.qkv_proj(hidden_states)
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         if (
             self.use_prefill_qk_norm_mrope
             and forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
             and qkv.ndim == 2
             and qkv.shape[0] >= 128
             and qkv.dtype == torch.bfloat16
-            and qkv.is_contiguous()
-            and positions.shape == (3, qkv.shape[0])
-            and positions.stride(-1) == 1
             and not forward_batch.contains_mm_inputs()
         ):
             self.rotary_emb._match_cos_sin_cache_dtype(qkv)
-            if _prefill_qk_mode == 2:
-                q_fp8 = self._forward_prefill_fp8(qkv, positions, forward_batch)
-                if q_fp8 is not None:
-                    return q_fp8, None, None
-            q, k = qwen3_vl_prefill_qk_norm_mrope(
+            kv_cache = (
+                self._get_prefill_fp8_kv_cache(forward_batch)
+                if _prefill_qk_mode == 2
+                else None
+            )
+            fused = try_fused_qk_norm_mrope(
                 qkv,
                 self.q_norm.weight,
                 self.k_norm.weight,
                 self.rotary_emb.cos_sin_cache,
                 positions,
                 self.q_norm.variance_epsilon,
+                num_heads=self.num_heads,
+                num_kv_heads=self.num_kv_heads,
+                mrope_section=self.rotary_emb.mrope_section,
+                kv_cache=kv_cache,
             )
-            return q, k, v
+            if fused is not None:
+                return fused
+        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         if _is_hcu and _use_fused_qwen_bailing_rotary:
             # Fused RMSNorm + RoPE + kv_store path through custom op.
             cos_sin_cache = self.rotary_emb.cos_sin_cache

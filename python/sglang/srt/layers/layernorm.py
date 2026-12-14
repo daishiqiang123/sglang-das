@@ -1465,20 +1465,20 @@ class GemmaRMSNorm(BaseFusedOp):
             use_attn_tp_group=use_attn_tp_group,
         )
 
-    def forward_with_shb_fp8_quant(
+    def forward_with_fp8_quant(
         self,
         x: torch.Tensor,
         residual: torch.Tensor,
         post_residual_addition: Optional[torch.Tensor] = None,
     ):
-        from sglang.kernels.ops.elementwise.shb_projection_fp8 import (
-            gemma_add_rms_to_fp8,
+        from sglang.kernels.ops.quantization.fp8_quantize import (
+            fused_add_rmsnorm_fp8,
         )
 
         if post_residual_addition is not None:
             residual = residual + post_residual_addition
-        q, scale = gemma_add_rms_to_fp8(
-            x, residual, self.weight.data, self.variance_epsilon
+        q, scale = fused_add_rmsnorm_fp8(
+            x, residual, self.weight.data, self.variance_epsilon, weight_bias=1.0
         )
         return (q, scale, x.dtype), residual
 

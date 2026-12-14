@@ -59,7 +59,6 @@ from sglang.srt.utils import (
     is_cpu,
     is_flashinfer_available,
     is_gfx95_supported,
-    is_gfx946_supported,
     is_hcu,
     is_hip,
     is_sm90_supported,
@@ -1498,16 +1497,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
         x = dispatch_output.hidden_states
         topk_output = dispatch_output.topk_output
-        if (
-            envs.SGLANG_TEST_HCU_WFP4A16_MOEC.get()
-            and is_gfx946_supported(x.device)
-            and TopKOutputChecker.format_is_standard(topk_output)
-        ):
-            from ._hcu_wfp4a16_moec import apply_wfp4a16_moec
-
-            output = apply_wfp4a16_moec(self, layer, x, topk_output)
-            if output is not None:
-                return StandardCombineInput(hidden_states=output)
         if _is_cpu:
             if use_intel_amx_backend(layer):
                 from sglang.srt.layers.moe.topk import apply_topk_weights_cpu

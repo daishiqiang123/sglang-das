@@ -206,12 +206,12 @@ _shb_fp8_prep = (
     if is_gfx946_supported()
     else set()
 )
-if "gdn-out" in _shb_fp8_prep:
-    from sglang.kernels.ops.elementwise.shb_gdn_projection_fp8 import (
-        gdn_gated_rms_to_fp8,
+if _shb_fp8_prep.intersection({"input", "gate", "gdn-out"}):
+    from sglang.kernels.ops.quantization.fp8_quantize import (
+        fused_rmsnorm_gated_fp8,
+        fused_sigmoid_mul_fp8,
+        supports_fused_fp8_quant,
     )
-if "gate" in _shb_fp8_prep:
-    from sglang.kernels.ops.elementwise.shb_projection_fp8 import sigmoid_gate_to_fp8
 
 if _is_cuda:
     from sglang.kernels.ops.attention.fused_qk_rmsnorm_rope_gate import (
@@ -470,8 +470,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self._shb_gdn_out_fp8 = (
             "gdn-out" in _shb_fp8_prep
             and self.attn_tp_size == 1
-            and self.num_v_heads == 32
-            and self.head_v_dim == 128
+            and supports_fused_fp8_quant(self.head_v_dim, self.num_v_heads)
+            and self.norm.bias is None
             and self.norm.activation in ("swish", "silu")
             and self.norm.norm_before_gate
             and self.norm.group_size is None
@@ -901,7 +901,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         if (
             self._shb_gdn_out_fp8
-            and z_shape_og[1:] == (32, 128)
+            and z_shape_og[1:] == (self.num_v_heads, self.head_v_dim)
+            and self.norm.weight.shape == (self.head_v_dim,)
             and (0 < z_shape_og[0] <= 64 or z_shape_og[0] >= 4096)
             and core_attn_out.dtype
             == z.dtype
@@ -911,7 +912,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and z.is_contiguous()
             and self.norm.weight.is_contiguous()
         ):
-            q, scale = gdn_gated_rms_to_fp8(
+            q, scale = fused_rmsnorm_gated_fp8(
                 core_attn_out.view(z_shape_og),
                 z.view(z_shape_og),
                 self.norm.weight,
@@ -1217,7 +1218,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         self._shb_input_fp8 = (
             "input" in _shb_fp8_prep
             and self.attn_tp_size == 1
-            and config.hidden_size == 2048
+            and supports_fused_fp8_quant(config.hidden_size)
             and getattr(
                 getattr(self.qkv_proj, "scheme", None), "channel_fp8_backend", None
             )
@@ -1226,7 +1227,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         self._shb_gate_fp8 = (
             "gate" in _shb_fp8_prep
             and self.attn_tp_size == 1
-            and self.q_size == 4096
+            and supports_fused_fp8_quant(self.q_size)
             and getattr(
                 getattr(self.o_proj, "scheme", None), "channel_fp8_backend", None
             )
@@ -1443,6 +1444,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             self._shb_gate_fp8
             and gate is not None
             and gate.ndim == 2
+            and gate.shape[1] == self.q_size
             and gate.shape == attn_output.shape
             and gate.is_contiguous()
             and attn_output.is_contiguous()
@@ -1452,7 +1454,8 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                 or "gate-prefill" in _shb_fp8_prep
             )
         ):
-            attn_output = sigmoid_gate_to_fp8(attn_output, gate)
+            quantized, scales = fused_sigmoid_mul_fp8(attn_output, gate)
+            attn_output = (quantized, scales, attn_output.dtype)
         elif self.attn_output_gate:
             if not _is_npu:
                 attn_output = fused_sigmoid_mul(attn_output, gate, inplace=True)
@@ -1479,6 +1482,8 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             and hidden_states.ndim == 2
             and hidden_states.shape[0] > 0
             and hidden_states.shape == residual.shape
+            and hidden_states.shape[1:] == self.input_layernorm.weight.shape
+            and self.input_layernorm.weight.is_contiguous()
             and hidden_states.is_contiguous()
             and residual.is_contiguous()
             and hidden_states.dtype
@@ -1496,7 +1501,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                 residual,
                 forward_batch,
                 captured_last_layer_outputs=captured_last_layer_outputs,
-                quant_format="shb_gemma_fp8_per_token" if fuse_input_fp8 else "",
+                quant_format="gemma_fp8_per_token" if fuse_input_fp8 else "",
             )
         )
 

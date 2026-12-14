@@ -843,7 +843,6 @@ class Envs:
     # priority order (asm > moe_c > triton). Default keeps autodetection.
     SGLANG_FORCE_AITER_MOE_C = EnvBool(False)
     SGLANG_FORCE_AITER_MOE_TRITON = EnvBool(False)
-    SGLANG_TEST_HCU_WFP4A16_MOEC = EnvBool(False)
     # Fold `silu(gate) * up` into the triton MoE up-GEMM epilogue. W13 rows are
     # permuted in place at load so gate/up land in adjacent columns of the same
     # output tile, which removes intermediate_cache1 and the standalone
